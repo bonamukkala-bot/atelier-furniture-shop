@@ -4,10 +4,12 @@ import { useToast } from '../../context/ToastContext'
 import {
   AI_AGENT_COLORS,
   formatDurationMmSs,
+  formatInr,
   formatIstDateTime,
   formatTranscriptTime,
   getStatusBadgeStyle,
   type VoiceConversation,
+  type VoiceOrderRequest,
 } from '../../lib/aiAgentUtils'
 
 interface CallDetailProps {
@@ -116,6 +118,7 @@ function CallDetailPanel({
   const [transcript, setTranscript] = useState<unknown>(null)
   const [sentiment, setSentiment] = useState<string | null>(null)
   const [extractedDetails, setExtractedDetails] = useState<ExtractedDetailItem[]>([])
+  const [bookingRequest, setBookingRequest] = useState<VoiceOrderRequest | null>(null)
 
   const [recordingLoading, setRecordingLoading] = useState(Boolean(call.call_ref?.trim()))
   const [recordingState, setRecordingState] = useState<'ready' | 'not_ready' | 'unavailable'>(
@@ -220,10 +223,33 @@ function CallDetailPanel({
               availableAt: null,
             })
 
-        const [transcriptRes, rawRes, recordingOutcome] = await Promise.all([
+        const rawCaller = call.caller_last10?.trim() || ''
+        const digitsCaller = rawCaller.replace(/\D/g, '')
+        const callerKey = digitsCaller.length >= 10 ? digitsCaller.slice(-10) : rawCaller
+        const anchorRaw = call.started_at || call.created_at
+        const anchorMs = anchorRaw ? Date.parse(anchorRaw) : Number.NaN
+        const twoHoursMs = 2 * 60 * 60 * 1000
+
+        const bookingPromise =
+          callerKey && Number.isFinite(anchorMs)
+            ? supabase
+                .from('voice_order_requests')
+                .select(
+                  'id, caller_last10, customer_name, product_id, product_name, quantity, unit_price, delivery_zone_id, delivery_fee, total, house_no, street_area, pincode, delivery_address, address_lat, address_lng, fee_to_confirm, transferred_to_owner, status, created_at'
+                )
+                .eq('caller_last10', callerKey)
+                .gte('created_at', new Date(anchorMs - twoHoursMs).toISOString())
+                .lte('created_at', new Date(anchorMs + twoHoursMs).toISOString())
+                .order('created_at', { ascending: false })
+                .limit(1)
+                .maybeSingle()
+            : Promise.resolve({ data: null, error: null })
+
+        const [transcriptRes, rawRes, recordingOutcome, bookingRes] = await Promise.all([
           transcriptPromise,
           rawPromise,
           recordingPromise,
+          bookingPromise,
         ])
 
         if (cancelled) return
@@ -233,6 +259,13 @@ function CallDetailPanel({
         setRecordingReason(recordingOutcome.reason)
         setRecordingAvailableAt(recordingOutcome.availableAt)
         setRecordingLoading(false)
+
+        if (bookingRes.error) {
+          showToast(bookingRes.error.message || 'Failed to load booking details', 'error')
+          setBookingRequest(null)
+        } else {
+          setBookingRequest((bookingRes.data as VoiceOrderRequest | null) ?? null)
+        }
 
         if (transcriptRes.error) {
           showToast(transcriptRes.error.message || 'Failed to load call transcript', 'error')
@@ -747,6 +780,133 @@ function CallDetailPanel({
               </div>
             </div>
           )}
+
+          {/* Booking from this call */}
+          <div
+            style={{
+              background: AI_AGENT_COLORS.cream,
+              border: `1px solid ${AI_AGENT_COLORS.border}`,
+              borderRadius: 4,
+              padding: '14px 16px',
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
+                  textTransform: 'uppercase',
+                  color: AI_AGENT_COLORS.muted,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                Booking from this call
+              </div>
+              {bookingRequest && (bookingRequest.fee_to_confirm || bookingRequest.transferred_to_owner) && (
+                <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                  {bookingRequest.fee_to_confirm && (
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        padding: '2px 9px',
+                        borderRadius: 12,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        fontFamily: 'Inter, sans-serif',
+                        background: AI_AGENT_COLORS.amberBg,
+                        color: AI_AGENT_COLORS.amberText,
+                        border: `1px solid ${AI_AGENT_COLORS.amberBorder}`,
+                      }}
+                    >
+                      Fee to confirm
+                    </span>
+                  )}
+                  {bookingRequest.transferred_to_owner && (
+                    <span
+                      style={{
+                        display: 'inline-block',
+                        padding: '2px 9px',
+                        borderRadius: 12,
+                        fontSize: 11,
+                        fontWeight: 600,
+                        fontFamily: 'Inter, sans-serif',
+                        background: AI_AGENT_COLORS.greenBg,
+                        color: AI_AGENT_COLORS.greenText,
+                        border: `1px solid ${AI_AGENT_COLORS.greenBorder}`,
+                      }}
+                    >
+                      Transferred to owner
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {loadingDetail ? (
+              <div
+                style={{
+                  fontSize: 13,
+                  color: AI_AGENT_COLORS.muted,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                Checking booking...
+              </div>
+            ) : !bookingRequest ? (
+              <div
+                style={{
+                  fontSize: 13,
+                  color: AI_AGENT_COLORS.muted,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                No booking from this call
+              </div>
+            ) : (
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(110px, 140px) 1fr',
+                  rowGap: 8,
+                  columnGap: 12,
+                  fontSize: 13,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                <span style={{ color: AI_AGENT_COLORS.muted, fontWeight: 500 }}>Item</span>
+                <span style={{ color: AI_AGENT_COLORS.ink, fontWeight: 500, wordBreak: 'break-word' }}>
+                  {(bookingRequest.product_name?.trim() || 'Unknown product')} &times;{' '}
+                  {bookingRequest.quantity ?? 1}
+                </span>
+
+                <span style={{ color: AI_AGENT_COLORS.muted, fontWeight: 500 }}>Total</span>
+                <span style={{ color: AI_AGENT_COLORS.ink, fontWeight: 500 }}>
+                  {formatInr(bookingRequest.total)}
+                </span>
+
+                <span style={{ color: AI_AGENT_COLORS.muted, fontWeight: 500 }}>
+                  Delivery address
+                </span>
+                <span style={{ color: AI_AGENT_COLORS.ink, wordBreak: 'break-word' }}>
+                  {bookingRequest.delivery_address?.trim() ||
+                    [bookingRequest.house_no, bookingRequest.street_area, bookingRequest.pincode]
+                      .filter(Boolean)
+                      .join(', ') ||
+                    '—'}
+                </span>
+              </div>
+            )}
+          </div>
 
           {/* Transcript */}
           <div>
