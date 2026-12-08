@@ -26,3 +26,13 @@ entrypoint = "./functions/voice-order-status/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/voice-product-info/index.ts"
+
+[functions.voice-sales]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/voice-sales/index.ts"
+
+[functions.voice-call-webhook]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/voice-call-webhook/index.ts"

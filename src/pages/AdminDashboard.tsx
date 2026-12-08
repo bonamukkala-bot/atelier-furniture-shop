@@ -15,12 +15,13 @@ import PayrollSummary from '../components/PayrollSummary'
 import Settings from '../components/Settings'
 import DeliveryEnquiriesList from '../components/DeliveryEnquiriesList'
 import DeliveryOrdersList from '../components/DeliveryOrdersList'
+import AiAgent from '../components/AiAgent'
 import { ToastProvider, useToast } from '../context/ToastContext'
 import type { Product, Worker } from '../lib/types'
 import { isEnquiryStale } from '../lib/constants'
 import { triggerReviewRequest } from '../lib/reviewRequest'
 
-type ActiveView = 'dashboard' | 'products' | 'orders' | 'delivery-enquiries' | 'customers' | 'workers' | 'settings'
+type ActiveView = 'dashboard' | 'products' | 'orders' | 'delivery-enquiries' | 'customers' | 'ai-agent' | 'workers' | 'settings'
 type DrawerMode =
   | 'product-add'
   | 'product-edit'
@@ -75,6 +76,12 @@ const IconCustomers = () => (
     <circle cx="9" cy="7" r="4" />
     <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
     <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+  </svg>
+)
+
+const IconAiAgent = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z" />
   </svg>
 )
 
@@ -704,6 +711,7 @@ function AdminDashboardInner() {
         ]
       : []),
     { view: 'customers', label: 'Customers', icon: <IconCustomers /> },
+    { view: 'ai-agent', label: 'AI Agent', icon: <IconAiAgent /> },
     { view: 'workers', label: 'Workers', icon: <IconWorkers /> },
     { view: 'settings', label: 'Settings', icon: <IconSettings /> },
   ]
@@ -1752,6 +1760,9 @@ function AdminDashboardInner() {
 
             {/* ════════ CUSTOMERS ════════ */}
             {activeView === 'customers' && <Customers />}
+
+            {/* ════════ AI AGENT ════════ */}
+            {activeView === 'ai-agent' && <AiAgent />}
 
             {/* ════════ WORKERS & PAYROLL ════════ */}
             {activeView === 'workers' && (
