@@ -36,3 +36,8 @@ entrypoint = "./functions/voice-sales/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/voice-call-webhook/index.ts"
+
+[functions.voice-recording]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/voice-recording/index.ts"

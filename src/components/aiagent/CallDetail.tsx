@@ -5,6 +5,7 @@ import {
   AI_AGENT_COLORS,
   formatDurationMmSs,
   formatIstDateTime,
+  formatTranscriptTime,
   getStatusBadgeStyle,
   type VoiceConversation,
 } from '../../lib/aiAgentUtils'
@@ -116,34 +117,109 @@ function CallDetailPanel({
   const [sentiment, setSentiment] = useState<string | null>(null)
   const [extractedDetails, setExtractedDetails] = useState<ExtractedDetailItem[]>([])
 
+  const [recordingLoading, setRecordingLoading] = useState(Boolean(call.call_ref?.trim()))
+  const [recordingState, setRecordingState] = useState<'ready' | 'not_ready' | 'unavailable'>(
+    call.call_ref?.trim() ? 'not_ready' : 'unavailable'
+  )
+  const [recordingUrl, setRecordingUrl] = useState<string | null>(null)
+  const [recordingReason, setRecordingReason] = useState<string | null>(
+    call.call_ref?.trim() ? null : 'bad_call_ref'
+  )
+
   const [pendingStatus, setPendingStatus] = useState<'resolved' | 'escalated' | 'unresolved' | null>(null)
   const [updatingStatus, setUpdatingStatus] = useState(false)
   const statusLockRef = useRef(false)
+
+  async function fetchRecordingStatus(callRef: string) {
+    const { data, error } = await supabase.functions.invoke('voice-recording', {
+      body: { call_ref: callRef },
+    })
+
+    if (error) {
+      const ctx = (error as { context?: unknown }).context
+      const httpStatus =
+        ctx &&
+        typeof ctx === 'object' &&
+        'status' in ctx &&
+        typeof (ctx as { status?: unknown }).status === 'number'
+          ? (ctx as { status: number }).status
+          : null
+      const reason = httpStatus ? `function_error (${httpStatus})` : 'function_error'
+      return { state: 'unavailable' as const, url: null, reason }
+    }
+
+    if (!data || typeof data !== 'object') {
+      return { state: 'unavailable' as const, url: null, reason: 'api_bad_json' }
+    }
+
+    const res = data as { status?: string; url?: string; reason?: string }
+    const reason =
+      typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null
+
+    if (res.status === 'ready' && typeof res.url === 'string' && res.url.startsWith('https://')) {
+      return { state: 'ready' as const, url: res.url, reason: null }
+    }
+    if (res.status === 'not_ready') {
+      return { state: 'not_ready' as const, url: null, reason }
+    }
+    return { state: 'unavailable' as const, url: null, reason }
+  }
+
+  async function handleRetryRecording() {
+    const ref = call.call_ref?.trim()
+    if (!ref || recordingLoading) return
+    setRecordingLoading(true)
+    try {
+      const outcome = await fetchRecordingStatus(ref)
+      setRecordingState(outcome.state)
+      setRecordingUrl(outcome.url)
+      setRecordingReason(outcome.reason)
+    } catch {
+      setRecordingState('unavailable')
+      setRecordingUrl(null)
+      setRecordingReason('function_error')
+    } finally {
+      setRecordingLoading(false)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
 
     async function loadDetail() {
       try {
+        const ref = call.call_ref?.trim() || ''
         const transcriptPromise = supabase
           .from('voice_conversations')
           .select('transcript')
           .eq('id', call.id)
           .maybeSingle()
 
-        const rawPromise =
-          call.call_ref && call.call_ref.trim()
-            ? supabase
-                .from('voice_webhook_raw')
-                .select('payload')
-                .filter('payload->>call_id', 'eq', call.call_ref.trim())
-                .limit(1)
-                .maybeSingle()
-            : Promise.resolve({ data: null, error: null })
+        const rawPromise = ref
+          ? supabase
+              .from('voice_webhook_raw')
+              .select('payload')
+              .filter('payload->>call_id', 'eq', ref)
+              .limit(1)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null })
 
-        const [transcriptRes, rawRes] = await Promise.all([transcriptPromise, rawPromise])
+        const recordingPromise = ref
+          ? fetchRecordingStatus(ref)
+          : Promise.resolve({ state: 'unavailable' as const, url: null, reason: 'bad_call_ref' })
+
+        const [transcriptRes, rawRes, recordingOutcome] = await Promise.all([
+          transcriptPromise,
+          rawPromise,
+          recordingPromise,
+        ])
 
         if (cancelled) return
+
+        setRecordingState(recordingOutcome.state)
+        setRecordingUrl(recordingOutcome.url)
+        setRecordingReason(recordingOutcome.reason)
+        setRecordingLoading(false)
 
         if (transcriptRes.error) {
           showToast(transcriptRes.error.message || 'Failed to load call transcript', 'error')
@@ -186,6 +262,7 @@ function CallDetailPanel({
       } finally {
         if (!cancelled) {
           setLoadingDetail(false)
+          setRecordingLoading(false)
         }
       }
     }
@@ -457,32 +534,93 @@ function CallDetailPanel({
             >
               Recording
             </div>
-            {call.audio_url && call.audio_url.trim() ? (
+            <div
+              style={{
+                background: AI_AGENT_COLORS.cream,
+                border: `1px solid ${AI_AGENT_COLORS.border}`,
+                borderRadius: 4,
+                padding: '12px 14px',
+              }}
+            >
+              {recordingLoading ? (
+                <div
+                  style={{
+                    fontSize: 13,
+                    color: AI_AGENT_COLORS.muted,
+                    fontFamily: 'Inter, sans-serif',
+                  }}
+                >
+                  Loading recording...
+                </div>
+              ) : recordingState === 'ready' && recordingUrl ? (
+                <audio controls preload="none" src={recordingUrl} style={{ width: '100%' }} />
+              ) : (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <div>
+                    <div
+                      style={{
+                        fontSize: 13,
+                        color: AI_AGENT_COLORS.muted,
+                        fontFamily: 'Inter, sans-serif',
+                      }}
+                    >
+                      {recordingState === 'not_ready'
+                        ? "Recording isn't ready yet. Try again in a minute."
+                        : "Recording couldn't be loaded"}
+                    </div>
+                    {recordingReason && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: AI_AGENT_COLORS.muted,
+                          fontFamily: 'Inter, sans-serif',
+                          marginTop: 2,
+                        }}
+                      >
+                        Reason: {recordingReason}
+                      </div>
+                    )}
+                  </div>
+                  {call.call_ref?.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryRecording()}
+                      style={{
+                        padding: '6px 12px',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        background: '#fff',
+                        color: AI_AGENT_COLORS.brown,
+                        border: `1px solid ${AI_AGENT_COLORS.border}`,
+                        borderRadius: 2,
+                        cursor: 'pointer',
+                        fontFamily: 'Inter, sans-serif',
+                      }}
+                    >
+                      Check again
+                    </button>
+                  )}
+                </div>
+              )}
               <div
                 style={{
-                  background: AI_AGENT_COLORS.cream,
-                  border: `1px solid ${AI_AGENT_COLORS.border}`,
-                  borderRadius: 4,
-                  padding: '10px 12px',
-                }}
-              >
-                <audio controls src={call.audio_url.trim()} style={{ width: '100%' }} />
-              </div>
-            ) : (
-              <div
-                style={{
-                  background: AI_AGENT_COLORS.cream,
-                  border: `1px solid ${AI_AGENT_COLORS.border}`,
-                  borderRadius: 4,
-                  padding: '12px 14px',
-                  fontSize: 13,
+                  fontSize: 11,
                   color: AI_AGENT_COLORS.muted,
                   fontFamily: 'Inter, sans-serif',
+                  marginTop: 8,
                 }}
               >
-                Recording isn&apos;t connected yet
+                Recordings are for staff only.
               </div>
-            )}
+            </div>
           </div>
 
           {/* Summary & Sentiment */}
@@ -663,6 +801,7 @@ function CallDetailPanel({
               >
                 {parsedTranscript.map((turn, index) => {
                   const isAgent = turn.role === 'agent'
+                  const displayTime = formatTranscriptTime(turn.time)
                   return (
                     <div
                       key={`${turn.role}-${index}`}
@@ -691,7 +830,7 @@ function CallDetailPanel({
                         }}
                       >
                         <span>{isAgent ? 'Agent' : 'Caller'}</span>
-                        {turn.time && <span style={{ fontWeight: 500 }}>{turn.time}</span>}
+                        {displayTime && <span style={{ fontWeight: 500 }}>{displayTime}</span>}
                       </div>
                       <div
                         style={{

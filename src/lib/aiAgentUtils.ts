@@ -118,6 +118,39 @@ export function formatIstDateTime(value: string | null | undefined): string {
   return `${get('day')} ${get('month')} ${get('year')}, ${get('hour')}:${get('minute')}`
 }
 
+export function formatTranscriptTime(value: string | null | undefined): string | null {
+  if (!value) return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+
+  const utcMatch = trimmed.match(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/)
+  const isoCandidate = utcMatch ? `${trimmed.replace(' ', 'T')}Z` : trimmed
+  const date = new Date(isoCandidate)
+
+  if (Number.isNaN(date.getTime())) {
+    return trimmed
+  }
+
+  const parts = new Intl.DateTimeFormat('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true,
+  }).formatToParts(date)
+
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? ''
+
+  const hour = get('hour')
+  const minute = get('minute')
+  const second = get('second')
+  const dayPeriod = get('dayPeriod').toLowerCase()
+
+  if (!hour || !minute || !second) return trimmed
+  return `${hour}:${minute}:${second}${dayPeriod ? ` ${dayPeriod}` : ''}`
+}
+
 export function maskPhone(phone: string | null | undefined): string {
   if (!phone) return 'Unknown'
   const digits = phone.replace(/\D/g, '')
