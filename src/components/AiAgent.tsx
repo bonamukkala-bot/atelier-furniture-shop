@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { AI_AGENT_COLORS, type DateRangeOption } from '../lib/aiAgentUtils'
 import OverviewTab from './aiagent/OverviewTab'
+import CallsTab from './aiagent/CallsTab'
 
 type AiAgentTab = 'overview' | 'requests' | 'tickets' | 'calls'
 
@@ -111,6 +112,8 @@ function AiAgent() {
 
       {activeTab === 'overview' ? (
         <OverviewTab dateRange={dateRange} />
+      ) : activeTab === 'calls' ? (
+        <CallsTab dateRange={dateRange} />
       ) : (
         <div className="admin-content-card" style={{ textAlign: 'center', padding: '40px 24px' }}>
           <p style={{ fontSize: 14, color: AI_AGENT_COLORS.muted, fontFamily: 'Inter, sans-serif', margin: 0 }}>

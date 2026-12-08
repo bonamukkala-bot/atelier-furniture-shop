@@ -1,0 +1,818 @@
+import { useEffect, useRef, useState } from 'react'
+import { supabase } from '../../lib/supabaseClient'
+import { useToast } from '../../context/ToastContext'
+import {
+  AI_AGENT_COLORS,
+  formatDurationMmSs,
+  formatIstDateTime,
+  getStatusBadgeStyle,
+  type VoiceConversation,
+} from '../../lib/aiAgentUtils'
+
+interface CallDetailProps {
+  call: VoiceConversation | null
+  onClose: () => void
+  onStatusUpdated: (callId: string, newStatus: string) => void | Promise<void>
+}
+
+interface TranscriptTurn {
+  role: 'agent' | 'caller'
+  text: string
+  time: string | null
+}
+
+interface ExtractedDetailItem {
+  label: string
+  value: string
+}
+
+function isEmptyVariable(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  const lower = trimmed.toLowerCase()
+  if (lower === 'na' || lower === 'n/a' || lower === 'not provided') return null
+  return trimmed
+}
+
+function normalizeTranscript(raw: unknown): TranscriptTurn[] | string | null {
+  if (raw === null || raw === undefined) return null
+
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed ? trimmed : null
+  }
+
+  if (!Array.isArray(raw) || raw.length === 0) return null
+
+  const turns: TranscriptTurn[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const rawText = typeof obj.text === 'string' ? obj.text.trim() : ''
+    if (!rawText) continue
+    const rawRole = typeof obj.role === 'string' ? obj.role.trim().toLowerCase() : ''
+    const role: 'agent' | 'caller' =
+      rawRole === 'agent' || rawRole === 'assistant' ? 'agent' : 'caller'
+    const rawTime = typeof obj.time === 'string' && obj.time.trim() ? obj.time.trim() : null
+    turns.push({ role, text: rawText, time: rawTime })
+  }
+
+  return turns.length > 0 ? turns : null
+}
+
+function getSentimentBadgeStyle(sentiment: string): {
+  background: string
+  color: string
+  border: string
+} {
+  const s = sentiment.toLowerCase()
+  if (s.includes('pos')) {
+    return {
+      background: AI_AGENT_COLORS.greenBg,
+      color: AI_AGENT_COLORS.greenText,
+      border: `1px solid ${AI_AGENT_COLORS.greenBorder}`,
+    }
+  }
+  if (s.includes('neg')) {
+    return {
+      background: AI_AGENT_COLORS.redBg,
+      color: AI_AGENT_COLORS.redText,
+      border: `1px solid ${AI_AGENT_COLORS.redBorder}`,
+    }
+  }
+  return {
+    background: AI_AGENT_COLORS.neutralBg,
+    color: AI_AGENT_COLORS.neutralText,
+    border: `1px solid ${AI_AGENT_COLORS.neutralBorder}`,
+  }
+}
+
+export default function CallDetail({ call, onClose, onStatusUpdated }: CallDetailProps) {
+  if (!call) return null
+
+  return (
+    <CallDetailPanel
+      key={call.id}
+      call={call}
+      onClose={onClose}
+      onStatusUpdated={onStatusUpdated}
+    />
+  )
+}
+
+function CallDetailPanel({
+  call,
+  onClose,
+  onStatusUpdated,
+}: {
+  call: VoiceConversation
+  onClose: () => void
+  onStatusUpdated: (callId: string, newStatus: string) => void | Promise<void>
+}) {
+  const { showToast } = useToast()
+  const [loadingDetail, setLoadingDetail] = useState(true)
+  const [transcript, setTranscript] = useState<unknown>(null)
+  const [sentiment, setSentiment] = useState<string | null>(null)
+  const [extractedDetails, setExtractedDetails] = useState<ExtractedDetailItem[]>([])
+
+  const [pendingStatus, setPendingStatus] = useState<'resolved' | 'escalated' | 'unresolved' | null>(null)
+  const [updatingStatus, setUpdatingStatus] = useState(false)
+  const statusLockRef = useRef(false)
+
+  useEffect(() => {
+    let cancelled = false
+
+    async function loadDetail() {
+      try {
+        const transcriptPromise = supabase
+          .from('voice_conversations')
+          .select('transcript')
+          .eq('id', call.id)
+          .maybeSingle()
+
+        const rawPromise =
+          call.call_ref && call.call_ref.trim()
+            ? supabase
+                .from('voice_webhook_raw')
+                .select('payload')
+                .filter('payload->>call_id', 'eq', call.call_ref.trim())
+                .limit(1)
+                .maybeSingle()
+            : Promise.resolve({ data: null, error: null })
+
+        const [transcriptRes, rawRes] = await Promise.all([transcriptPromise, rawPromise])
+
+        if (cancelled) return
+
+        if (transcriptRes.error) {
+          showToast(transcriptRes.error.message || 'Failed to load call transcript', 'error')
+        } else {
+          setTranscript(transcriptRes.data?.transcript ?? null)
+        }
+
+        if (!rawRes.error && rawRes.data && rawRes.data.payload && typeof rawRes.data.payload === 'object') {
+          const payload = rawRes.data.payload as Record<string, unknown>
+          const callReport =
+            payload.call_report && typeof payload.call_report === 'object'
+              ? (payload.call_report as Record<string, unknown>)
+              : null
+
+          if (callReport) {
+            const rawSentiment = isEmptyVariable(callReport.sentiment)
+            setSentiment(rawSentiment)
+
+            const vars =
+              callReport.extracted_variables && typeof callReport.extracted_variables === 'object'
+                ? (callReport.extracted_variables as Record<string, unknown>)
+                : null
+
+            if (vars) {
+              const items: ExtractedDetailItem[] = [
+                { label: 'Caller name', value: isEmptyVariable(vars.caller_name) ?? '' },
+                { label: 'Product', value: isEmptyVariable(vars.order_product) ?? '' },
+                { label: 'Callback message', value: isEmptyVariable(vars.callback_message) ?? '' },
+                { label: 'Callback number', value: isEmptyVariable(vars.callback_phone_number) ?? '' },
+              ].filter((item) => item.value.length > 0)
+
+              setExtractedDetails(items)
+            }
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          showToast(err instanceof Error ? err.message : 'Failed to load call details', 'error')
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingDetail(false)
+        }
+      }
+    }
+
+    void loadDetail()
+    return () => {
+      cancelled = true
+    }
+  }, [call.id, call.call_ref, showToast])
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !updatingStatus) {
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [updatingStatus, onClose])
+
+  async function handleConfirmStatusChange() {
+    if (!pendingStatus || updatingStatus || statusLockRef.current) return
+    statusLockRef.current = true
+    setUpdatingStatus(true)
+
+    try {
+      const { error } = await supabase
+        .from('voice_conversations')
+        .update({ status: pendingStatus })
+        .eq('id', call.id)
+
+      if (error) {
+        showToast(error.message || 'Could not update call status', 'error')
+        return
+      }
+
+      const targetLabel =
+        pendingStatus === 'resolved'
+          ? 'Resolved'
+          : pendingStatus === 'escalated'
+            ? 'Escalated'
+            : 'Unresolved'
+
+      showToast(`Call marked as ${targetLabel}`, 'success')
+      const updated = pendingStatus
+      setPendingStatus(null)
+      await onStatusUpdated(call.id, updated)
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not update call status', 'error')
+    } finally {
+      statusLockRef.current = false
+      setUpdatingStatus(false)
+    }
+  }
+
+  const displayName =
+    call.customer_name && call.customer_name.trim()
+      ? call.customer_name.trim()
+      : call.caller_last10 && call.caller_last10.trim()
+        ? call.caller_last10.trim()
+        : 'Unknown caller'
+
+  const showPhoneSubline = Boolean(
+    call.customer_name &&
+      call.customer_name.trim() &&
+      call.caller_last10 &&
+      call.caller_last10.trim()
+  )
+
+  const badge = getStatusBadgeStyle(call.status)
+  const currentStatus = (call.status || '').toLowerCase()
+  const parsedTranscript = normalizeTranscript(transcript)
+
+  const statusButtons: {
+    key: 'resolved' | 'escalated' | 'unresolved'
+    label: string
+    activeBg: string
+    activeText: string
+    activeBorder: string
+  }[] = [
+    {
+      key: 'resolved',
+      label: 'Mark resolved',
+      activeBg: AI_AGENT_COLORS.greenBar,
+      activeText: '#FFFFFF',
+      activeBorder: AI_AGENT_COLORS.greenBar,
+    },
+    {
+      key: 'escalated',
+      label: 'Mark escalated',
+      activeBg: AI_AGENT_COLORS.amberBar,
+      activeText: '#FFFFFF',
+      activeBorder: AI_AGENT_COLORS.amberBar,
+    },
+    {
+      key: 'unresolved',
+      label: 'Mark unresolved',
+      activeBg: AI_AGENT_COLORS.redBar,
+      activeText: '#FFFFFF',
+      activeBorder: AI_AGENT_COLORS.redBar,
+    },
+  ]
+
+  return (
+    <div
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(43,36,32,0.45)',
+        zIndex: 50,
+      }}
+      onClick={() => {
+        if (!updatingStatus) onClose()
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="call-detail-title"
+        style={{
+          position: 'fixed',
+          top: 0,
+          right: 0,
+          width: '100%',
+          maxWidth: '500px',
+          height: '100vh',
+          background: '#fff',
+          boxShadow: '-4px 0 24px rgba(0,0,0,0.15)',
+          zIndex: 51,
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div
+          style={{
+            padding: '20px 24px',
+            borderBottom: `1px solid ${AI_AGENT_COLORS.border}`,
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            gap: 12,
+          }}
+        >
+          <div style={{ minWidth: 0 }}>
+            <div
+              style={{
+                fontSize: 10,
+                fontWeight: 700,
+                letterSpacing: '0.12em',
+                textTransform: 'uppercase',
+                color: AI_AGENT_COLORS.gold,
+                fontFamily: 'Inter, sans-serif',
+                marginBottom: 4,
+              }}
+            >
+              Call details
+            </div>
+            <h2
+              id="call-detail-title"
+              style={{
+                fontFamily: 'Fraunces, serif',
+                fontSize: 20,
+                fontWeight: 400,
+                color: AI_AGENT_COLORS.ink,
+                margin: 0,
+                wordBreak: 'break-word',
+              }}
+            >
+              {displayName}
+            </h2>
+            {showPhoneSubline && (
+              <div
+                style={{
+                  fontSize: 13,
+                  color: AI_AGENT_COLORS.brown,
+                  fontFamily: 'Inter, sans-serif',
+                  marginTop: 2,
+                }}
+              >
+                {call.caller_last10}
+              </div>
+            )}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                marginTop: 8,
+                fontSize: 12,
+                color: AI_AGENT_COLORS.muted,
+                fontFamily: 'Inter, sans-serif',
+              }}
+            >
+              <span>{formatIstDateTime(call.started_at || call.created_at)}</span>
+              <span>·</span>
+              <span>{formatDurationMmSs(call.duration_seconds)}</span>
+              <span
+                style={{
+                  display: 'inline-block',
+                  padding: '2px 9px',
+                  borderRadius: 12,
+                  fontSize: 11,
+                  fontWeight: 600,
+                  background: badge.background,
+                  color: badge.color,
+                  border: badge.border,
+                }}
+              >
+                {badge.label}
+              </span>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            aria-label="Close call details"
+            disabled={updatingStatus}
+            onClick={onClose}
+            style={{
+              background: 'none',
+              border: `1px solid ${AI_AGENT_COLORS.border}`,
+              borderRadius: 2,
+              padding: '8px 10px',
+              cursor: updatingStatus ? 'not-allowed' : 'pointer',
+              color: AI_AGENT_COLORS.muted,
+              display: 'flex',
+              minHeight: '40px',
+              minWidth: '40px',
+              alignItems: 'center',
+              justifyContent: 'center',
+              flexShrink: 0,
+            }}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+        </div>
+
+        {/* Scrollable Content */}
+        <div
+          style={{
+            flex: 1,
+            padding: '20px 24px',
+            overflowY: 'auto',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 20,
+          }}
+        >
+          {/* Audio Box */}
+          <div>
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                letterSpacing: '0.08em',
+                textTransform: 'uppercase',
+                color: AI_AGENT_COLORS.muted,
+                marginBottom: 8,
+                fontFamily: 'Inter, sans-serif',
+              }}
+            >
+              Recording
+            </div>
+            {call.audio_url && call.audio_url.trim() ? (
+              <div
+                style={{
+                  background: AI_AGENT_COLORS.cream,
+                  border: `1px solid ${AI_AGENT_COLORS.border}`,
+                  borderRadius: 4,
+                  padding: '10px 12px',
+                }}
+              >
+                <audio controls src={call.audio_url.trim()} style={{ width: '100%' }} />
+              </div>
+            ) : (
+              <div
+                style={{
+                  background: AI_AGENT_COLORS.cream,
+                  border: `1px solid ${AI_AGENT_COLORS.border}`,
+                  borderRadius: 4,
+                  padding: '12px 14px',
+                  fontSize: 13,
+                  color: AI_AGENT_COLORS.muted,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                Recording isn&apos;t connected yet
+              </div>
+            )}
+          </div>
+
+          {/* Summary & Sentiment */}
+          <div>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                marginBottom: 8,
+              }}
+            >
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
+                  textTransform: 'uppercase',
+                  color: AI_AGENT_COLORS.muted,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                Summary
+              </div>
+              {sentiment && (
+                <span
+                  style={{
+                    ...getSentimentBadgeStyle(sentiment),
+                    padding: '2px 9px',
+                    borderRadius: 12,
+                    fontSize: 11,
+                    fontWeight: 600,
+                    fontFamily: 'Inter, sans-serif',
+                    textTransform: 'capitalize',
+                  }}
+                >
+                  {sentiment}
+                </span>
+              )}
+            </div>
+            <p
+              style={{
+                margin: 0,
+                fontSize: 13,
+                lineHeight: 1.6,
+                color: call.summary?.trim() ? AI_AGENT_COLORS.ink : AI_AGENT_COLORS.muted,
+                fontFamily: 'Inter, sans-serif',
+                whiteSpace: 'pre-line',
+              }}
+            >
+              {call.summary?.trim() || 'No summary'}
+            </p>
+          </div>
+
+          {/* Details from the call (extracted_variables) */}
+          {extractedDetails.length > 0 && (
+            <div
+              style={{
+                background: AI_AGENT_COLORS.cream,
+                border: `1px solid ${AI_AGENT_COLORS.border}`,
+                borderRadius: 4,
+                padding: '14px 16px',
+              }}
+            >
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  letterSpacing: '0.08em',
+                  textTransform: 'uppercase',
+                  color: AI_AGENT_COLORS.muted,
+                  marginBottom: 10,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                Details from the call
+              </div>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(110px, 140px) 1fr',
+                  rowGap: 8,
+                  columnGap: 12,
+                  fontSize: 13,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                {extractedDetails.map((item) => (
+                  <div key={item.label} style={{ display: 'contents' }}>
+                    <span style={{ color: AI_AGENT_COLORS.muted, fontWeight: 500 }}>
+                      {item.label}
+                    </span>
+                    <span style={{ color: AI_AGENT_COLORS.ink, wordBreak: 'break-word' }}>
+                      {item.value}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Transcript */}
+          <div>
+            <div
+              style={{
+                fontSize: 11,
+                fontWeight: 600,
+                letterSpacing: '0.08em',
+                textTransform: 'uppercase',
+                color: AI_AGENT_COLORS.muted,
+                marginBottom: 10,
+                fontFamily: 'Inter, sans-serif',
+              }}
+            >
+              Transcript
+            </div>
+
+            {loadingDetail ? (
+              <div
+                style={{
+                  padding: '16px',
+                  background: AI_AGENT_COLORS.cream,
+                  border: `1px solid ${AI_AGENT_COLORS.border}`,
+                  borderRadius: 4,
+                  fontSize: 13,
+                  color: AI_AGENT_COLORS.muted,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                Loading transcript...
+              </div>
+            ) : !parsedTranscript ? (
+              <div
+                style={{
+                  padding: '16px',
+                  background: AI_AGENT_COLORS.cream,
+                  border: `1px solid ${AI_AGENT_COLORS.border}`,
+                  borderRadius: 4,
+                  fontSize: 13,
+                  color: AI_AGENT_COLORS.muted,
+                  fontFamily: 'Inter, sans-serif',
+                }}
+              >
+                No transcript for this call
+              </div>
+            ) : typeof parsedTranscript === 'string' ? (
+              <div
+                style={{
+                  maxHeight: 340,
+                  overflowY: 'auto',
+                  padding: '14px',
+                  background: AI_AGENT_COLORS.cream,
+                  border: `1px solid ${AI_AGENT_COLORS.border}`,
+                  borderRadius: 4,
+                  fontSize: 13,
+                  lineHeight: 1.6,
+                  color: AI_AGENT_COLORS.ink,
+                  fontFamily: 'Inter, sans-serif',
+                  whiteSpace: 'pre-line',
+                }}
+              >
+                {parsedTranscript}
+              </div>
+            ) : (
+              <div
+                style={{
+                  maxHeight: 340,
+                  overflowY: 'auto',
+                  padding: '14px',
+                  background: '#FAF7F2',
+                  border: `1px solid ${AI_AGENT_COLORS.border}`,
+                  borderRadius: 4,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                {parsedTranscript.map((turn, index) => {
+                  const isAgent = turn.role === 'agent'
+                  return (
+                    <div
+                      key={`${turn.role}-${index}`}
+                      style={{
+                        alignSelf: isAgent ? 'flex-start' : 'flex-end',
+                        maxWidth: '85%',
+                        background: isAgent ? '#FFFFFF' : 'rgba(184, 135, 75, 0.14)',
+                        border: `1px solid ${
+                          isAgent ? AI_AGENT_COLORS.border : 'rgba(184, 135, 75, 0.38)'
+                        }`,
+                        borderRadius: 8,
+                        padding: '8px 12px',
+                        fontFamily: 'Inter, sans-serif',
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 10,
+                          marginBottom: 4,
+                          fontSize: 10,
+                          fontWeight: 600,
+                          color: isAgent ? AI_AGENT_COLORS.muted : AI_AGENT_COLORS.amberText,
+                        }}
+                      >
+                        <span>{isAgent ? 'Agent' : 'Caller'}</span>
+                        {turn.time && <span style={{ fontWeight: 500 }}>{turn.time}</span>}
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 13,
+                          lineHeight: 1.5,
+                          color: AI_AGENT_COLORS.ink,
+                          whiteSpace: 'pre-line',
+                          wordBreak: 'break-word',
+                        }}
+                      >
+                        {turn.text}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Footer Status Actions */}
+        <div
+          style={{
+            padding: '14px 24px',
+            borderTop: `1px solid ${AI_AGENT_COLORS.border}`,
+            background: AI_AGENT_COLORS.cream,
+          }}
+        >
+          {pendingStatus ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div
+                style={{
+                  fontSize: 13,
+                  color: AI_AGENT_COLORS.ink,
+                  fontFamily: 'Inter, sans-serif',
+                  fontWeight: 500,
+                }}
+              >
+                Update status to{' '}
+                <strong>
+                  {pendingStatus === 'resolved'
+                    ? 'Resolved'
+                    : pendingStatus === 'escalated'
+                      ? 'Escalated'
+                      : 'Unresolved'}
+                </strong>
+                ?
+              </div>
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  disabled={updatingStatus}
+                  onClick={() => setPendingStatus(null)}
+                  style={{
+                    padding: '8px 14px',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    background: '#fff',
+                    color: AI_AGENT_COLORS.brown,
+                    border: `1px solid ${AI_AGENT_COLORS.border}`,
+                    borderRadius: 2,
+                    cursor: updatingStatus ? 'not-allowed' : 'pointer',
+                    opacity: updatingStatus ? 0.6 : 1,
+                    fontFamily: 'Inter, sans-serif',
+                  }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={updatingStatus}
+                  onClick={handleConfirmStatusChange}
+                  style={{
+                    padding: '8px 14px',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    background: AI_AGENT_COLORS.brown,
+                    color: AI_AGENT_COLORS.cream,
+                    border: `1px solid ${AI_AGENT_COLORS.brown}`,
+                    borderRadius: 2,
+                    cursor: updatingStatus ? 'not-allowed' : 'pointer',
+                    opacity: updatingStatus ? 0.6 : 1,
+                    fontFamily: 'Inter, sans-serif',
+                  }}
+                >
+                  {updatingStatus ? 'Updating...' : 'Confirm'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              {statusButtons.map((btn) => {
+                const isCurrent = currentStatus === btn.key
+                return (
+                  <button
+                    key={btn.key}
+                    type="button"
+                    disabled={updatingStatus || isCurrent}
+                    onClick={() => setPendingStatus(btn.key)}
+                    style={{
+                      flex: '1 1 110px',
+                      padding: '9px 10px',
+                      fontSize: 12,
+                      fontWeight: 600,
+                      borderRadius: 2,
+                      fontFamily: 'Inter, sans-serif',
+                      cursor: isCurrent || updatingStatus ? 'default' : 'pointer',
+                      background: isCurrent ? btn.activeBg : '#fff',
+                      color: isCurrent ? btn.activeText : AI_AGENT_COLORS.brown,
+                      border: `1px solid ${isCurrent ? btn.activeBorder : AI_AGENT_COLORS.border}`,
+                      transition: 'all 0.15s ease',
+                    }}
+                  >
+                    {btn.label}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
