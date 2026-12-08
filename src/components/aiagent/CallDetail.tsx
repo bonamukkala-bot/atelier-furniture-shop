@@ -125,6 +125,7 @@ function CallDetailPanel({
   const [recordingReason, setRecordingReason] = useState<string | null>(
     call.call_ref?.trim() ? null : 'bad_call_ref'
   )
+  const [recordingAvailableAt, setRecordingAvailableAt] = useState<string | null>(null)
 
   const [pendingStatus, setPendingStatus] = useState<'resolved' | 'escalated' | 'unresolved' | null>(null)
   const [updatingStatus, setUpdatingStatus] = useState(false)
@@ -145,24 +146,28 @@ function CallDetailPanel({
           ? (ctx as { status: number }).status
           : null
       const reason = httpStatus ? `function_error (${httpStatus})` : 'function_error'
-      return { state: 'unavailable' as const, url: null, reason }
+      return { state: 'unavailable' as const, url: null, reason, availableAt: null }
     }
 
     if (!data || typeof data !== 'object') {
-      return { state: 'unavailable' as const, url: null, reason: 'api_bad_json' }
+      return { state: 'unavailable' as const, url: null, reason: 'api_bad_json', availableAt: null }
     }
 
-    const res = data as { status?: string; url?: string; reason?: string }
+    const res = data as { status?: string; url?: string; reason?: string; available_at?: unknown }
     const reason =
       typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null
+    const availableAt =
+      typeof res.available_at === 'string' && res.available_at.trim()
+        ? res.available_at.trim()
+        : null
 
     if (res.status === 'ready' && typeof res.url === 'string' && res.url.startsWith('https://')) {
-      return { state: 'ready' as const, url: res.url, reason: null }
+      return { state: 'ready' as const, url: res.url, reason: null, availableAt: null }
     }
     if (res.status === 'not_ready') {
-      return { state: 'not_ready' as const, url: null, reason }
+      return { state: 'not_ready' as const, url: null, reason, availableAt }
     }
-    return { state: 'unavailable' as const, url: null, reason }
+    return { state: 'unavailable' as const, url: null, reason, availableAt: null }
   }
 
   async function handleRetryRecording() {
@@ -174,10 +179,12 @@ function CallDetailPanel({
       setRecordingState(outcome.state)
       setRecordingUrl(outcome.url)
       setRecordingReason(outcome.reason)
+      setRecordingAvailableAt(outcome.availableAt)
     } catch {
       setRecordingState('unavailable')
       setRecordingUrl(null)
       setRecordingReason('function_error')
+      setRecordingAvailableAt(null)
     } finally {
       setRecordingLoading(false)
     }
@@ -206,7 +213,12 @@ function CallDetailPanel({
 
         const recordingPromise = ref
           ? fetchRecordingStatus(ref)
-          : Promise.resolve({ state: 'unavailable' as const, url: null, reason: 'bad_call_ref' })
+          : Promise.resolve({
+              state: 'unavailable' as const,
+              url: null,
+              reason: 'bad_call_ref',
+              availableAt: null,
+            })
 
         const [transcriptRes, rawRes, recordingOutcome] = await Promise.all([
           transcriptPromise,
@@ -219,6 +231,7 @@ function CallDetailPanel({
         setRecordingState(recordingOutcome.state)
         setRecordingUrl(recordingOutcome.url)
         setRecordingReason(recordingOutcome.reason)
+        setRecordingAvailableAt(recordingOutcome.availableAt)
         setRecordingLoading(false)
 
         if (transcriptRes.error) {
@@ -576,6 +589,18 @@ function CallDetailPanel({
                         ? "Recording isn't ready yet. Try again in a minute."
                         : "Recording couldn't be loaded"}
                     </div>
+                    {recordingState === 'not_ready' && recordingAvailableAt && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: AI_AGENT_COLORS.muted,
+                          fontFamily: 'Inter, sans-serif',
+                          marginTop: 2,
+                        }}
+                      >
+                        OmniDimension says it will be available at {recordingAvailableAt}
+                      </div>
+                    )}
                     {recordingReason && (
                       <div
                         style={{
