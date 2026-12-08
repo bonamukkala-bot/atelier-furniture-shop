@@ -94,22 +94,60 @@ function asInteger(value: unknown): number | null {
   return null;
 }
 
-function extractFromNumber(payload: Record<string, unknown>): string | null {
-  const raw = payload.from_number;
-  if (typeof raw !== "string") {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || trimmed.length > 30) {
-    return null;
-  }
-  return trimmed;
-}
-
-function last10Digits(phone: string | null): string {
+function last10Digits(phone: string | null | undefined): string {
   if (!phone) return "";
   const digits = phone.replace(/\D/g, "");
   return digits.length >= 10 ? digits.slice(-10) : digits;
+}
+
+function readNestedStringField(
+  payload: Record<string, unknown>,
+  keys: string[],
+): string | null {
+  const containers: Array<Record<string, unknown>> = [payload];
+  for (const nestedKey of ["call_metadata", "metadata", "call"]) {
+    const nested = payload[nestedKey];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      containers.push(nested as Record<string, unknown>);
+    }
+  }
+  for (const container of containers) {
+    for (const key of keys) {
+      const val = container[key];
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if (trimmed.length > 0) {
+          return trimmed.slice(0, 60);
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractCallerLast10(payload: Record<string, unknown>): string | null {
+  const direction = readNestedStringField(payload, ["call_direction", "direction"])?.toLowerCase() ?? null;
+  const fromRaw = readNestedStringField(payload, ["from_number", "from"]);
+  const toRaw = readNestedStringField(payload, ["to_number", "to"]);
+  const agentLast10 = last10Digits(Deno.env.get("AGENT_PHONE_LAST10") ?? "");
+
+  let selected: string | null;
+  if (direction === "outbound") {
+    selected = toRaw;
+  } else if (direction !== null) {
+    selected = fromRaw;
+  } else if (
+    agentLast10.length > 0 &&
+    fromRaw !== null &&
+    last10Digits(fromRaw) === agentLast10
+  ) {
+    selected = toRaw;
+  } else {
+    selected = fromRaw;
+  }
+
+  const normalized = last10Digits(selected);
+  return normalized.length > 0 ? normalized : null;
 }
 
 const ACTION_RPCS = {
@@ -618,8 +656,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const restClient = { supabaseUrl, serviceRoleKey };
 
   if (actionParam === "book_order") {
-    const fromNumber = extractFromNumber(payload);
-    const callerLast10 = last10Digits(fromNumber);
+    const callerLast10 = extractCallerLast10(payload) ?? "";
+    const fromNumber = callerLast10 || null;
     const customerName = asTrimmedText(payload.customer_name, 120);
     const productNameInput = asTrimmedText(payload.product_name, 150);
     const parsedQty = asInteger(payload.quantity);
@@ -785,7 +823,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   if (actionParam === "prepare_order") {
-    const fromNumber = extractFromNumber(payload);
+    const fromNumber = extractCallerLast10(payload);
     if (!fromNumber) {
       return jsonResponse({ result: "no_caller_number" }, 200);
     }
@@ -907,7 +945,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   }
 
   if (actionParam === "confirm_order") {
-    const fromNumber = extractFromNumber(payload);
+    const fromNumber = extractCallerLast10(payload);
     if (!fromNumber) {
       return jsonResponse({ result: "no_caller_number" }, 200);
     }
@@ -950,7 +988,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     serviceRoleKey,
     ACTION_RPCS.create_ticket,
     {
-      p_phone: extractFromNumber(payload),
+      p_phone: extractCallerLast10(payload),
       p_reason: asTrimmedText(payload.reason, 120),
       p_summary: asTrimmedText(payload.summary, 1000),
     },
