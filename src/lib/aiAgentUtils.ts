@@ -14,6 +14,11 @@ export interface VoiceOrderRequest {
   house_no: string | null
   street_area: string | null
   pincode: string | null
+  delivery_address?: string | null
+  address_lat?: number | null
+  address_lng?: number | null
+  fee_to_confirm?: boolean | null
+  transferred_to_owner?: boolean | null
   status: 'draft' | 'pending_review' | 'approved' | 'rejected' | string
   created_at: string
 }
